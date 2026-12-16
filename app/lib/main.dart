@@ -84,8 +84,12 @@ class Store {
     final dir = await getApplicationSupportDirectory();
     final db = await openDatabase(
       p.join(dir.path, 'notivo.db'),
-      version: 4,
+      version: 5,
       onUpgrade: (db, oldVersion, _) async {
+        if (oldVersion < 5) {
+          // Saved undo histories grew past Android's 2 MB row limit and stopped pages loading.
+          await db.execute("UPDATE annotations SET history='[]'");
+        }
         if (oldVersion < 4) {
           await db.execute('ALTER TABLE scores ADD COLUMN opened_at TEXT');
         }
@@ -561,6 +565,7 @@ class Store {
   Future<List<Map<String, dynamic>>> annotations(int scoreId, int page) async {
     final row = await (await _db).query(
       'annotations',
+      columns: ['data'],
       where: 'score_id=? AND page=?',
       whereArgs: [scoreId, page],
       limit: 1,
@@ -576,14 +581,14 @@ class Store {
     int scoreId,
     int page,
     List<Map<String, dynamic>> data,
-    List<List<Map<String, dynamic>>> history,
     DateTime lastEdited,
   ) async {
     await (await _db).insert('annotations', {
       'score_id': scoreId,
       'page': page,
       'data': jsonEncode(data),
-      'history': jsonEncode(history),
+      // Undo lives in memory only: a saved history made rows too big to read back.
+      'history': '[]',
       'last_edited': lastEdited.toIso8601String(),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
@@ -599,24 +604,6 @@ class Store {
     return row.isEmpty
         ? null
         : DateTime.tryParse(row.first['last_edited']! as String);
-  }
-
-  Future<List<List<Map<String, dynamic>>>> history(
-    int scoreId,
-    int page,
-  ) async {
-    final row = await (await _db).query(
-      'annotations',
-      columns: ['history'],
-      where: 'score_id=? AND page=?',
-      whereArgs: [scoreId, page],
-      limit: 1,
-    );
-    return row.isEmpty
-        ? []
-        : (jsonDecode(row.first['history']! as String) as List)
-              .map((e) => List<Map<String, dynamic>>.from(e))
-              .toList();
   }
 }
 
@@ -1922,12 +1909,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Text(tr(context, 'Desenvolvido por'), style: designText(13, c.tx2)),
+                            Text(
+                              tr(context, 'Desenvolvido por'),
+                              style: designText(13, c.tx2),
+                            ),
                             const SizedBox(width: 8),
                             // The brand lime vanishes on white, so in light mode the dot takes the diamond's color.
-                            BispoDevMark(color: c.tx, dot: c.dark ? const Color(0xffC8FF4D) : c.tx),
+                            BispoDevMark(
+                              color: c.tx,
+                              dot: c.dark ? const Color(0xffC8FF4D) : c.tx,
+                            ),
                             const SizedBox(width: 6),
-                            Text('Bispo Dev', style: designText(13, c.tx, weight: FontWeight.w800)),
+                            Text(
+                              'Bispo Dev',
+                              style: designText(
+                                13,
+                                c.tx,
+                                weight: FontWeight.w800,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -3385,24 +3385,33 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                           buildDefaultDragHandles: false,
                                           onReorderItem: _moveTab,
                                           // The held tab lifts into a card; the others slide aside.
-                                          proxyDecorator: (child, _, animation) =>
-                                              AnimatedBuilder(
+                                          proxyDecorator:
+                                              (
+                                                child,
+                                                _,
+                                                animation,
+                                              ) => AnimatedBuilder(
                                                 animation: animation,
                                                 builder: (context, child) {
                                                   final t = Curves.easeOut
-                                                      .transform(animation.value);
+                                                      .transform(
+                                                        animation.value,
+                                                      );
                                                   return Transform.scale(
                                                     scale: 1 + .04 * t,
                                                     child: Material(
                                                       color: c.bg,
                                                       elevation: 6 * t,
                                                       shadowColor: c.accent
-                                                          .withValues(alpha: .35),
+                                                          .withValues(
+                                                            alpha: .35,
+                                                          ),
                                                       borderRadius:
                                                           BorderRadius.circular(
                                                             10,
                                                           ),
-                                                      clipBehavior: Clip.antiAlias,
+                                                      clipBehavior:
+                                                          Clip.antiAlias,
                                                       child: child,
                                                     ),
                                                   );
@@ -3828,7 +3837,7 @@ class AnnotationPad extends StatefulWidget {
 class _AnnotationPadState extends State<AnnotationPad> {
   List<Map<String, dynamic>> strokes = [];
   List<List<Map<String, dynamic>>> undoStack = [];
-  // Redo lives only in memory; the undo history is what gets saved.
+  // Undo and redo live only in memory; only the strokes are saved.
   List<List<Map<String, dynamic>>> redoStack = [];
   Map<String, dynamic>? current;
   DateTime? lastEdited;
@@ -3850,7 +3859,6 @@ class _AnnotationPadState extends State<AnnotationPad> {
         widget.scoreId,
         widget.page,
       );
-      final history = await Store.instance.history(widget.scoreId, widget.page);
       final edited = await Store.instance.lastAnnotationEdit(
         widget.scoreId,
         widget.page,
@@ -3858,10 +3866,6 @@ class _AnnotationPadState extends State<AnnotationPad> {
       if (mounted)
         setState(() {
           strokes = saved;
-          // Pages saved before the limit existed may carry a longer history.
-          undoStack = history.length > maxUndoSteps
-              ? history.sublist(history.length - maxUndoSteps)
-              : history;
           lastEdited = edited;
           ready = true;
         });
@@ -3885,8 +3889,9 @@ class _AnnotationPadState extends State<AnnotationPad> {
       .toList();
 
   Map<String, double> _point(Offset offset, Size size) => {
-    'x': (offset.dx / size.width).clamp(0.0, 1.0),
-    'y': (offset.dy / size.height).clamp(0.0, 1.0),
+    // 4 decimals is sub-pixel and keeps saved pages about 3x smaller.
+    'x': ((offset.dx / size.width).clamp(0.0, 1.0) * 1e4).round() / 1e4,
+    'y': ((offset.dy / size.height).clamp(0.0, 1.0) * 1e4).round() / 1e4,
   };
 
   void _start(Offset position, Size size) {
@@ -3952,7 +3957,6 @@ class _AnnotationPadState extends State<AnnotationPad> {
     lastEdited = DateTime.now();
     if (mounted) setState(() {});
     final data = _copyStrokes();
-    final history = List<List<Map<String, dynamic>>>.from(undoStack);
     final edited = lastEdited!;
     widget.onEdit?.call();
     pendingSave = pendingSave
@@ -3962,7 +3966,6 @@ class _AnnotationPadState extends State<AnnotationPad> {
             widget.scoreId,
             widget.page,
             data,
-            history,
             edited,
           ),
         );
@@ -4008,53 +4011,70 @@ class _AnnotationPadState extends State<AnnotationPad> {
       // A hovering pen (S Pen) shows the ring before it touches.
       onHover: (event) => pointer == null ? _aim(event.localPosition) : null,
       onExit: (_) => pointer == null ? _aim(null) : null,
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          if (pointer != null || event.buttons != kPrimaryButton) return;
-          if (widget.penOnly && event.kind == PointerDeviceKind.touch) return;
-          pointer = event.pointer;
-          _aim(event.localPosition);
-          _start(event.localPosition, context.size!);
-          widget.onDrawing?.call(true);
-        },
-        onPointerMove: (event) {
-          if (event.pointer != pointer) return;
-          _aim(event.localPosition);
-          _move(event.localPosition, context.size!);
-        },
-        onPointerUp: (event) {
-          if (event.pointer != pointer) return;
-          pointer = null;
-          // A pen lifted but still hovering keeps the ring; the finger hides it.
-          if (event.kind != PointerDeviceKind.stylus) _aim(null);
-          widget.onDrawing?.call(false);
-          _commit();
-        },
-        onPointerCancel: (event) {
-          if (event.pointer != pointer) return;
-          pointer = null;
-          current = null;
-          eraserAt = null;
-          if (undoStack.isNotEmpty) strokes = undoStack.removeLast();
-          widget.onDrawing?.call(false);
-          setState(() {});
-        },
-        child: CustomPaint(
-          painter: _StrokePainter([...strokes, if (current != null) current!]),
-          foregroundPainter: eraserAt == null || widget.tool != 'eraser'
-              ? null
-              : _EraserRing(
-                  eraserAt!,
-                  eraserRadius * widget.size,
-                  NotivoColors(context).tx2,
+      // Claims the pointer at once so the viewer never pans or pinch-zooms with the pen
+      // (a resting palm plus the pen would read as a pinch). Keyed: devices are fixed at creation.
+      child: RawGestureDetector(
+        key: ValueKey(widget.penOnly),
+        gestures: {
+          EagerGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                () => EagerGestureRecognizer(
+                  supportedDevices: widget.penOnly ? penDevices : null,
                 ),
-          child: const SizedBox.expand(),
+                (_) {},
+              ),
+        },
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (event) {
+            // Any button may be held with the tip: a pen's side button is easy to press by accident.
+            if (pointer != null || event.buttons & kPrimaryButton == 0) return;
+            if (widget.penOnly && !penDevices.contains(event.kind)) return;
+            pointer = event.pointer;
+            _aim(event.localPosition);
+            _start(event.localPosition, context.size!);
+            widget.onDrawing?.call(true);
+          },
+          onPointerMove: (event) {
+            if (event.pointer != pointer) return;
+            _aim(event.localPosition);
+            _move(event.localPosition, context.size!);
+          },
+          onPointerUp: _end,
+          // Android cancels the pen when it rejects a palm: keep the stroke, undo can drop it.
+          onPointerCancel: _end,
+          child: CustomPaint(
+            painter: _StrokePainter([
+              ...strokes,
+              if (current != null) current!,
+            ]),
+            foregroundPainter: eraserAt == null || widget.tool != 'eraser'
+                ? null
+                : _EraserRing(
+                    eraserAt!,
+                    eraserRadius * widget.size,
+                    NotivoColors(context).tx2,
+                  ),
+            child: const SizedBox.expand(),
+          ),
         ),
       ),
     ),
   );
+
+  void _end(PointerEvent event) {
+    if (event.pointer != pointer) return;
+    pointer = null;
+    // A pen lifted but still hovering keeps the ring; the finger hides it.
+    if (!penDevices.contains(event.kind) || event is PointerCancelEvent) {
+      _aim(null);
+    }
+    widget.onDrawing?.call(false);
+    _commit();
+  }
 }
+
+const penDevices = {PointerDeviceKind.stylus, PointerDeviceKind.invertedStylus};
 
 /// The eraser's reach around the finger or pen, the same radius [_erase] uses.
 class _EraserRing extends CustomPainter {
